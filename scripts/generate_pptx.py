@@ -1,50 +1,54 @@
 #!/usr/bin/env python3
 """
-slides.md → PPTX 변환기
+slides.md → PPTX 변환기 (템플릿 복제 방식)
+
+템플릿 슬라이드를 복제하고 텍스트만 교체하여 디자인을 100% 유지합니다.
+
+템플릿 슬라이드 구조 (가천대 템플릿 기준):
+  - 슬라이드 1: 표지 (제목, 영문부제, 교수명, 학기)
+  - 슬라이드 2: 목차 (01~04 번호 + 제목)
+  - 슬라이드 3: 섹션 구분 (큰 번호 + 섹션 제목)
+  - 슬라이드 4: 콘텐츠 (제목 + 본문 박스)
+  - 슬라이드 5~: 다양한 레이아웃 변형
 
 사용법:
     python scripts/generate_pptx.py
     python scripts/generate_pptx.py --input content/slides.md --output output/presentation.pptx
     python scripts/generate_pptx.py --template templates/my_template.pptx
-
-slides.md 포맷:
-    - YAML front matter (---로 감싸기): title, subtitle, author, affiliation, date
-    - ## 로 시작하는 줄 = 새 슬라이드 제목
-    - - 로 시작하는 줄 = 글머리 기호
-    - | 테이블 = 표 (간이 지원)
-    - > 로 시작하는 줄 = 발표자 노트
-    - <!-- image: path --> = 이미지 삽입
-    - --- = 슬라이드 구분 (## 없이 단독 사용 시)
 """
 
 import argparse
+import copy
 import re
 import os
 import sys
 from pathlib import Path
 from datetime import datetime
+from lxml import etree
 
 from pptx import Presentation
 from pptx.util import Inches, Pt, Emu
 from pptx.dml.color import RGBColor
-from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+from pptx.enum.text import PP_ALIGN
 from pptx.enum.shapes import MSO_SHAPE
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 
 
-# === 스타일 상수 ===
-BLUE_BAR_COLOR = RGBColor(0x1F, 0x4E, 0x79)      # 청색 세로 바
-GRAY_HEADER_COLOR = RGBColor(0xD9, 0xD9, 0xD9)    # 회색 헤더 배경
-DARK_TEXT = RGBColor(0x33, 0x33, 0x33)             # 본문 텍스트
+# === 스타일 상수 (템플릿 없을 때 폴백용) ===
+BLUE_BAR_COLOR = RGBColor(0x1F, 0x4E, 0x79)
+DARK_TEXT = RGBColor(0x33, 0x33, 0x33)
 WHITE_TEXT = RGBColor(0xFF, 0xFF, 0xFF)
-ACCENT_BLUE = RGBColor(0x2E, 0x75, 0xB6)          # 강조 청색
 
-SLIDE_WIDTH = Inches(13.333)   # 16:9 와이드스크린
+SLIDE_WIDTH = Inches(13.333)
 SLIDE_HEIGHT = Inches(7.5)
 
 FONT_TITLE = "맑은 고딕"
 FONT_BODY = "맑은 고딕"
-FONT_FALLBACK = "Arial"
 
+
+# ──────────────────────────────────────────
+# 마크다운 파싱 (기존과 동일)
+# ──────────────────────────────────────────
 
 def parse_front_matter(text):
     """YAML front matter 파싱 (간이)"""
@@ -65,7 +69,6 @@ def parse_slides(text):
     current = None
 
     for line in text.split('\n'):
-        # 슬라이드 제목
         if line.startswith('## '):
             if current:
                 slides.append(current)
@@ -78,32 +81,13 @@ def parse_slides(text):
                 'table': None,
                 'is_title': '표지' in title,
                 'is_thanks': '감사' in title,
-                'layout_hint': None,
             }
-            # 레이아웃 힌트
-            if '<!-- layout:' in line:
-                m = re.search(r'<!-- layout:\s*(\w+)', line)
-                if m:
-                    current['layout_hint'] = m.group(1)
             continue
 
-        # --- 만으로 슬라이드 구분 (front matter 제외)
         if line.strip() == '---':
             continue
 
         if current is None:
-            # 표지 전 라인은 무시 (이미 front matter에서 처리)
-            # 단, # 으로 시작하면 표지 콘텐츠로 취급
-            if line.startswith('# ') and not line.startswith('## '):
-                # 무시 — front matter의 title 사용
-                pass
-            continue
-
-        # 레이아웃 힌트 (인라인)
-        if '<!-- layout:' in line:
-            m = re.search(r'<!-- layout:\s*(\w+)', line)
-            if m:
-                current['layout_hint'] = m.group(1)
             continue
 
         # 이미지
@@ -117,7 +101,7 @@ def parse_slides(text):
             current['notes'].append(line[2:].strip())
             continue
 
-        # 테이블 (간이: | 로 시작하는 연속 줄)
+        # 테이블
         if line.strip().startswith('|'):
             if current['table'] is None:
                 current['table'] = []
@@ -127,7 +111,7 @@ def parse_slides(text):
         # 글머리 기호
         bullet_match = re.match(r'^(\s*)-\s+(.+)', line)
         if bullet_match:
-            indent = len(bullet_match.group(1)) // 2  # 들여쓰기 레벨
+            indent = len(bullet_match.group(1)) // 2
             text = bullet_match.group(2).strip()
             current['bullets'].append((indent, text))
             continue
@@ -140,9 +124,6 @@ def parse_slides(text):
             current['bullets'].append((indent, text))
             continue
 
-        # 빈 줄이나 기타: 무시
-        # ### 부제목 등은 별도 처리하지 않음 (표지에서 사용)
-
     if current:
         slides.append(current)
 
@@ -154,30 +135,337 @@ def parse_table(table_lines):
     rows = []
     for line in table_lines:
         cells = [c.strip() for c in line.strip('|').split('|')]
-        # 구분선 (---) 무시
         if all(re.match(r'^[-:]+$', c) for c in cells):
             continue
         rows.append(cells)
     return rows
 
 
-def strip_md_formatting(text):
-    """마크다운 굵게/이탤릭 제거 후 텍스트 반환 (서식 정보 포함)"""
-    segments = []
-    pattern = re.compile(r'\*\*(.+?)\*\*')
-    last_end = 0
-    for m in pattern.finditer(text):
-        if m.start() > last_end:
-            segments.append((text[last_end:m.start()], False))
-        segments.append((m.group(1), True))
-        last_end = m.end()
-    if last_end < len(text):
-        segments.append((text[last_end:], False))
-    return segments
+def strip_md(text):
+    """마크다운 **굵게** 제거, plain text 반환"""
+    return re.sub(r'\*\*(.+?)\*\*', r'\1', text)
 
+
+def bullets_to_text(bullets):
+    """글머리 기호 리스트를 줄바꿈 텍스트로 변환"""
+    lines = []
+    for level, text in bullets:
+        prefix = "  " * level + "• " if level > 0 else "• "
+        lines.append(prefix + strip_md(text))
+    return '\n'.join(lines)
+
+
+# ──────────────────────────────────────────
+# 템플릿 슬라이드 복제 엔진
+# ──────────────────────────────────────────
+
+def duplicate_slide(prs, slide_index):
+    """템플릿의 slide_index번째 슬라이드를 복제하여 끝에 추가"""
+    template_slide = prs.slides[slide_index]
+    slide_layout = template_slide.slide_layout
+
+    # 새 슬라이드 추가
+    new_slide = prs.slides.add_slide(slide_layout)
+
+    # 기존 placeholder 등 제거
+    for shape in list(new_slide.shapes):
+        sp = shape._element
+        sp.getparent().remove(sp)
+
+    # 템플릿 슬라이드의 모든 shape를 deep copy
+    for shape in template_slide.shapes:
+        el = copy.deepcopy(shape._element)
+        new_slide.shapes._spTree.append(el)
+
+    # 배경 복사
+    src_bg = template_slide.background._element
+    dst_bg = new_slide.background._element
+    # bgPr (background properties) 복사
+    nsmap = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',
+             'p': 'http://schemas.openxmlformats.org/presentationml/2006/main'}
+    src_bgPr = src_bg.find('p:bgPr', nsmap)
+    if src_bgPr is not None:
+        dst_bgPr = dst_bg.find('p:bgPr', nsmap)
+        if dst_bgPr is not None:
+            dst_bg.remove(dst_bgPr)
+        dst_bg.append(copy.deepcopy(src_bgPr))
+
+    return new_slide
+
+
+def set_shape_text(slide, shape_name, new_text):
+    """슬라이드에서 shape_name의 첫 번째 텍스트 프레임 내용을 교체 (서식 유지)"""
+    for shape in slide.shapes:
+        if shape.name == shape_name and shape.has_text_frame:
+            tf = shape.text_frame
+            if tf.paragraphs:
+                # 첫 번째 paragraph의 첫 번째 run 텍스트만 교체
+                p = tf.paragraphs[0]
+                if p.runs:
+                    p.runs[0].text = new_text
+                    # 나머지 run 제거
+                    for run in p.runs[1:]:
+                        run._r.getparent().remove(run._r)
+                else:
+                    p.text = new_text
+                # 나머지 paragraph 제거
+                for extra_p in tf.paragraphs[1:]:
+                    extra_p._p.getparent().remove(extra_p._p)
+            return True
+    return False
+
+
+def set_shape_multiline(slide, shape_name, lines):
+    """shape의 텍스트를 여러 줄로 교체 (첫 번째 paragraph의 서식 복제)"""
+    for shape in slide.shapes:
+        if shape.name == shape_name and shape.has_text_frame:
+            tf = shape.text_frame
+            if not tf.paragraphs:
+                return
+
+            # 첫 번째 paragraph를 서식 템플릿으로 사용
+            template_p = tf.paragraphs[0]._p
+
+            # 기존 paragraph 모두 제거
+            p_parent = template_p.getparent()
+            for p in list(tf.paragraphs):
+                p._p.getparent().remove(p._p)
+
+            # 새 paragraph 추가 (template 서식 복제)
+            for i, line_text in enumerate(lines):
+                new_p = copy.deepcopy(template_p)
+                # run 텍스트 교체
+                nsmap = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
+                runs = new_p.findall('a:r', nsmap)
+                if runs:
+                    # 첫 번째 run에 텍스트 설정
+                    t_elem = runs[0].find('a:t', nsmap)
+                    if t_elem is not None:
+                        t_elem.text = line_text
+                    # 나머지 run 제거
+                    for r in runs[1:]:
+                        new_p.remove(r)
+                else:
+                    # run이 없으면 새로 만들기
+                    r_elem = etree.SubElement(new_p, '{http://schemas.openxmlformats.org/drawingml/2006/main}r')
+                    t_elem = etree.SubElement(r_elem, '{http://schemas.openxmlformats.org/drawingml/2006/main}t')
+                    t_elem.text = line_text
+
+                p_parent.append(new_p)
+
+            return True
+    return False
+
+
+def find_shape_by_partial_name(slide, partial):
+    """shape name에 partial이 포함된 shape 찾기"""
+    for shape in slide.shapes:
+        if partial.lower() in shape.name.lower():
+            return shape
+    return None
+
+
+# ──────────────────────────────────────────
+# 템플릿 기반 슬라이드 생성
+# ──────────────────────────────────────────
+
+def remove_template_slides(prs):
+    """템플릿 기존 슬라이드 모두 제거"""
+    while len(prs.slides) > 0:
+        rId = prs.slides._sldIdLst[0].get(
+            '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id')
+        prs.part.drop_rel(rId)
+        prs.slides._sldIdLst.remove(prs.slides._sldIdLst[0])
+
+
+def analyze_template(prs):
+    """템플릿 슬라이드 유형 분석 → 인덱스 매핑 반환"""
+    mapping = {
+        'title': 0,       # 표지
+        'toc': 1,         # 목차
+        'section': 2,     # 섹션 구분
+        'content': 3,     # 콘텐츠 (기본)
+    }
+
+    # 추가 레이아웃 탐지 (슬라이드 수에 따라)
+    n = len(prs.slides)
+    if n > 4:
+        mapping['content'] = 3  # 기본 콘텐츠는 항상 4번째
+
+    # 다양한 콘텐츠 변형 수집
+    content_variants = []
+    for i in range(3, n):
+        content_variants.append(i)
+    mapping['content_variants'] = content_variants
+
+    return mapping
+
+
+class TemplateEngine:
+    """템플릿 기반 프레젠테이션 생성 엔진"""
+
+    def __init__(self, template_path):
+        self.tpl = Presentation(template_path)
+        self.mapping = analyze_template(self.tpl)
+        self.tpl_slide_count = len(self.tpl.slides)
+
+        # 각 슬라이드의 XML을 미리 저장
+        self.slide_xmls = []
+        self.slide_bgs = []
+        for slide in self.tpl.slides:
+            shapes_xml = []
+            for shape in slide.shapes:
+                shapes_xml.append(copy.deepcopy(shape._element))
+            self.slide_xmls.append(shapes_xml)
+
+            # 배경 저장
+            nsmap = {'p': 'http://schemas.openxmlformats.org/presentationml/2006/main'}
+            bgPr = slide.background._element.find('p:bgPr', nsmap)
+            self.slide_bgs.append(copy.deepcopy(bgPr) if bgPr is not None else None)
+
+        # 출력용 프레젠테이션 생성 (템플릿에서 슬라이드 제거)
+        self.prs = Presentation(template_path)
+        remove_template_slides(self.prs)
+
+    def _add_from_template(self, tpl_index):
+        """템플릿 tpl_index번째 슬라이드를 복제하여 추가"""
+        layout = self.tpl.slides[tpl_index].slide_layout
+        # 레이아웃이 출력 prs에 없을 수 있으므로 첫 번째 레이아웃 사용
+        try:
+            new_slide = self.prs.slides.add_slide(self.prs.slide_layouts[0])
+        except:
+            new_slide = self.prs.slides.add_slide(self.prs.slide_layouts[0])
+
+        # 기존 shapes 제거
+        for shape in list(new_slide.shapes):
+            sp = shape._element
+            sp.getparent().remove(sp)
+
+        # 템플릿 shapes 복사
+        for el in self.slide_xmls[tpl_index]:
+            new_slide.shapes._spTree.append(copy.deepcopy(el))
+
+        # 배경 복사
+        if self.slide_bgs[tpl_index] is not None:
+            nsmap = {'p': 'http://schemas.openxmlformats.org/presentationml/2006/main'}
+            dst_bg = new_slide.background._element
+            dst_bgPr = dst_bg.find('p:bgPr', nsmap)
+            if dst_bgPr is not None:
+                dst_bg.remove(dst_bgPr)
+            dst_bg.append(copy.deepcopy(self.slide_bgs[tpl_index]))
+
+        return new_slide
+
+    def add_title_slide(self, meta):
+        """표지 슬라이드 (템플릿 슬라이드 1 복제)"""
+        slide = self._add_from_template(self.mapping['title'])
+
+        title = meta.get('title', '')
+        subtitle = meta.get('subtitle', '')
+        author = meta.get('author', '')
+        affiliation = meta.get('affiliation', '')
+        date = meta.get('date', '')
+
+        # Text 2 = 한글 제목
+        set_shape_text(slide, 'Text 2', title)
+        # Text 3 = 영문 부제
+        set_shape_text(slide, 'Text 3', subtitle)
+        # Text 5 = 교수명 | 소속 + 날짜
+        author_line = f"{author}  |  {affiliation}" if affiliation else author
+        set_shape_multiline(slide, 'Text 5', [author_line, date])
+        # Text 1 = GACHON UNIVERSITY (그대로 유지)
+
+        return slide
+
+    def add_toc_slide(self, sections):
+        """목차 슬라이드 (템플릿 슬라이드 2 복제)"""
+        if self.tpl_slide_count < 2:
+            return None
+
+        slide = self._add_from_template(self.mapping['toc'])
+
+        # 목차 항목 교체 (Text 4/5 = 01번, Text 8/9 = 02번, ...)
+        toc_text_pairs = [
+            ('Text 4', 'Text 5'),   # 01
+            ('Text 8', 'Text 9'),   # 02
+            ('Text 12', 'Text 13'), # 03
+            ('Text 16', 'Text 17'), # 04
+        ]
+
+        for i, (num_name, title_name) in enumerate(toc_text_pairs):
+            if i < len(sections):
+                set_shape_text(slide, num_name, f"{i+1:02d}")
+                # 목차 제목은 한글만 (영문 줄 제거)
+                set_shape_multiline(slide, title_name, [sections[i]])
+            else:
+                set_shape_text(slide, num_name, '')
+                set_shape_multiline(slide, title_name, [''])
+
+        return slide
+
+    def add_section_slide(self, section_num, section_title):
+        """섹션 구분 슬라이드 (템플릿 슬라이드 3 복제)"""
+        if self.tpl_slide_count < 3:
+            return None
+
+        slide = self._add_from_template(self.mapping['section'])
+
+        # Text 0 = 섹션 번호 (큰 글씨)
+        set_shape_text(slide, 'Text 0', f"{section_num:02d}")
+        # Text 1 = 섹션 한글 제목
+        set_shape_text(slide, 'Text 1', section_title)
+        # Text 2 = 영문 제목 (비우거나 유지)
+        set_shape_text(slide, 'Text 2', '')
+
+        return slide
+
+    def add_content_slide(self, title, body_text, section_label='', page_num=''):
+        """콘텐츠 슬라이드 (템플릿 슬라이드 4 복제)"""
+        tpl_idx = self.mapping['content']
+        if tpl_idx >= self.tpl_slide_count:
+            tpl_idx = min(3, self.tpl_slide_count - 1)
+
+        slide = self._add_from_template(tpl_idx)
+
+        # Text 1 = 슬라이드 제목
+        set_shape_text(slide, 'Text 1', title)
+        # Text 3 = 섹션 라벨 (우측 상단)
+        if section_label:
+            set_shape_text(slide, 'Text 3', section_label)
+        # Text 5 = 본문 내용
+        body_lines = body_text.split('\n') if body_text else ['']
+        set_shape_multiline(slide, 'Text 5', body_lines)
+        # Text 7 = 페이지 번호
+        if page_num:
+            set_shape_text(slide, 'Text 7', str(page_num))
+
+        return slide
+
+    def add_thanks_slide(self, meta):
+        """감사 슬라이드 (템플릿 마지막 또는 표지 변형)"""
+        # 템플릿에 인용 슬라이드(14번)가 있으면 사용, 없으면 표지 재활용
+        quote_idx = min(13, self.tpl_slide_count - 1)
+        slide = self._add_from_template(quote_idx)
+
+        # 인용 텍스트 위치에 감사 메시지
+        set_shape_text(slide, 'Text 1', '감사합니다')
+        # 발표자 정보
+        author = meta.get('author', '')
+        affiliation = meta.get('affiliation', '')
+        set_shape_text(slide, 'Text 3', f"{author} | {affiliation}")
+
+        return slide
+
+    def save(self, output_path):
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        self.prs.save(output_path)
+
+
+# ──────────────────────────────────────────
+# 폴백: 템플릿 없을 때 기본 스타일
+# ──────────────────────────────────────────
 
 def set_font(run, name=FONT_BODY, size=18, bold=False, color=DARK_TEXT):
-    """폰트 설정 헬퍼"""
     run.font.name = name
     run.font.size = Pt(size)
     run.font.bold = bold
@@ -185,298 +473,155 @@ def set_font(run, name=FONT_BODY, size=18, bold=False, color=DARK_TEXT):
 
 
 def add_rich_text(tf, text, size=18, bold=False, color=DARK_TEXT, level=0):
-    """마크다운 굵게 처리를 포함한 텍스트 추가"""
     p = tf.add_paragraph()
     p.level = level
     p.space_after = Pt(4)
-
-    segments = strip_md_formatting(text)
-    for seg_text, is_bold in segments:
+    pattern = re.compile(r'\*\*(.+?)\*\*')
+    last_end = 0
+    for m in pattern.finditer(text):
+        if m.start() > last_end:
+            run = p.add_run()
+            run.text = text[last_end:m.start()]
+            set_font(run, size=size, bold=bold, color=color)
         run = p.add_run()
-        run.text = seg_text
-        set_font(run, size=size, bold=bold or is_bold, color=color)
-
+        run.text = m.group(1)
+        set_font(run, size=size, bold=True, color=color)
+        last_end = m.end()
+    if last_end < len(text):
+        run = p.add_run()
+        run.text = text[last_end:]
+        set_font(run, size=size, bold=bold, color=color)
     return p
 
 
-def add_blue_bar(slide):
-    """왼쪽 청색 세로 바 추가"""
-    bar = slide.shapes.add_shape(
-        MSO_SHAPE.RECTANGLE,
-        left=0, top=0,
-        width=Inches(0.4), height=SLIDE_HEIGHT
-    )
-    bar.fill.solid()
-    bar.fill.fore_color.rgb = BLUE_BAR_COLOR
-    bar.line.fill.background()
-    return bar
-
-
-def add_gray_header(slide):
-    """상단 회색 헤더 바 추가"""
-    header = slide.shapes.add_shape(
-        MSO_SHAPE.RECTANGLE,
-        left=Inches(0.4), top=0,
-        width=SLIDE_WIDTH - Inches(0.4), height=Inches(1.1)
-    )
-    header.fill.solid()
-    header.fill.fore_color.rgb = GRAY_HEADER_COLOR
-    header.line.fill.background()
-    return header
-
-
-def create_title_slide(prs, meta):
-    """표지 슬라이드 생성"""
-    slide = prs.slides.add_slide(prs.slide_layouts[6])  # blank
-
-    # 배경색
-    bg = slide.background
-    fill = bg.fill
-    fill.solid()
-    fill.fore_color.rgb = BLUE_BAR_COLOR
-
-    # 제목
-    title = meta.get('title', 'Presentation')
-    txBox = slide.shapes.add_textbox(
-        Inches(1.5), Inches(2.0), Inches(10), Inches(1.5)
-    )
-    tf = txBox.text_frame
-    tf.word_wrap = True
-    p = tf.paragraphs[0]
-    p.alignment = PP_ALIGN.CENTER
-    run = p.add_run()
-    run.text = title
-    set_font(run, name=FONT_TITLE, size=40, bold=True, color=WHITE_TEXT)
-
-    # 부제목
-    subtitle = meta.get('subtitle', '')
-    if subtitle:
-        p2 = tf.add_paragraph()
-        p2.alignment = PP_ALIGN.CENTER
-        p2.space_before = Pt(12)
-        run2 = p2.add_run()
-        run2.text = subtitle
-        set_font(run2, name=FONT_TITLE, size=24, color=WHITE_TEXT)
-
-    # 발표자 정보
-    info_box = slide.shapes.add_textbox(
-        Inches(1.5), Inches(5.0), Inches(10), Inches(1.5)
-    )
-    tf2 = info_box.text_frame
-    tf2.word_wrap = True
-    author = meta.get('author', '')
-    affiliation = meta.get('affiliation', '')
-    date = meta.get('date', datetime.now().strftime('%Y-%m-%d'))
-
-    for text in [author, affiliation, date]:
-        if text:
-            p = tf2.add_paragraph()
-            p.alignment = PP_ALIGN.CENTER
-            run = p.add_run()
-            run.text = text
-            set_font(run, size=18, color=WHITE_TEXT)
-
-    return slide
-
-
-def create_content_slide(prs, slide_data, project_root):
-    """일반 콘텐츠 슬라이드 생성"""
-    slide = prs.slides.add_slide(prs.slide_layouts[6])  # blank
-
-    # 청색 바 + 회색 헤더
-    add_blue_bar(slide)
-    add_gray_header(slide)
-
-    # 제목
-    title_box = slide.shapes.add_textbox(
-        Inches(0.7), Inches(0.15), Inches(11), Inches(0.85)
-    )
-    tf_title = title_box.text_frame
-    tf_title.word_wrap = True
-    p = tf_title.paragraphs[0]
-    p.alignment = PP_ALIGN.LEFT
-    run = p.add_run()
-    run.text = slide_data['title']
-    set_font(run, name=FONT_TITLE, size=28, bold=True, color=DARK_TEXT)
-
-    # 콘텐츠 영역 계산
-    content_top = Inches(1.3)
-    content_left = Inches(0.7)
-    content_width = Inches(11.5)
-    content_height = Inches(5.5)
-
-    has_table = slide_data['table'] is not None
-    has_image = len(slide_data['images']) > 0
-
-    # 이미지가 있으면 콘텐츠 영역 줄이기
-    if has_image:
-        content_width = Inches(7.0)
-
-    # 글머리 기호
-    if slide_data['bullets']:
-        txt_box = slide.shapes.add_textbox(
-            content_left, content_top, content_width, content_height
-        )
-        tf = txt_box.text_frame
-        tf.word_wrap = True
-
-        for i, (level, text) in enumerate(slide_data['bullets']):
-            add_rich_text(tf, text, size=18, level=level, color=DARK_TEXT)
-
-    # 테이블
-    if has_table:
-        table_data = parse_table(slide_data['table'])
-        if table_data:
-            rows = len(table_data)
-            cols = len(table_data[0]) if table_data else 1
-
-            tbl_top = content_top
-            if slide_data['bullets']:
-                # 글머리 기호 아래에 배치
-                bullet_count = len(slide_data['bullets'])
-                tbl_top = content_top + Inches(bullet_count * 0.4 + 0.3)
-
-            table_shape = slide.shapes.add_table(
-                rows, cols,
-                content_left, tbl_top,
-                content_width, Inches(min(rows * 0.5, 4.0))
-            )
-            table = table_shape.table
-
-            for r, row_data in enumerate(table_data):
-                for c, cell_text in enumerate(row_data):
-                    if c < cols:
-                        cell = table.cell(r, c)
-                        cell.text = cell_text.strip()
-                        for para in cell.text_frame.paragraphs:
-                            para.font.size = Pt(14)
-                            para.font.name = FONT_BODY
-                            if r == 0:
-                                para.font.bold = True
-                                para.font.color.rgb = WHITE_TEXT
-
-                # 헤더 행 색상
-                if r == 0:
-                    for c in range(cols):
-                        cell = table.cell(0, c)
-                        cell.fill.solid()
-                        cell.fill.fore_color.rgb = BLUE_BAR_COLOR
-
-    # 이미지
-    if has_image:
-        for i, img_path in enumerate(slide_data['images']):
-            full_path = os.path.join(project_root, img_path)
-            if os.path.exists(full_path):
-                try:
-                    slide.shapes.add_picture(
-                        full_path,
-                        Inches(8.5), content_top + Inches(i * 3.0),
-                        width=Inches(4.0)
-                    )
-                except Exception as e:
-                    print(f"  [!] 이미지 삽입 실패: {img_path} — {e}")
-            else:
-                print(f"  [!] 이미지 파일 없음: {full_path}")
-
-    # 발표자 노트
-    if slide_data['notes']:
-        notes_slide = slide.notes_slide
-        tf_notes = notes_slide.notes_text_frame
-        for note in slide_data['notes']:
-            p = tf_notes.add_paragraph()
-            p.text = note
-
-    return slide
-
-
-def create_thanks_slide(prs, slide_data):
-    """감사합니다 슬라이드"""
-    slide = prs.slides.add_slide(prs.slide_layouts[6])  # blank
-
-    bg = slide.background
-    fill = bg.fill
-    fill.solid()
-    fill.fore_color.rgb = BLUE_BAR_COLOR
-
-    txBox = slide.shapes.add_textbox(
-        Inches(1.5), Inches(2.5), Inches(10), Inches(1.5)
-    )
-    tf = txBox.text_frame
-    tf.word_wrap = True
-    p = tf.paragraphs[0]
-    p.alignment = PP_ALIGN.CENTER
-    run = p.add_run()
-    run.text = slide_data['title']
-    set_font(run, name=FONT_TITLE, size=44, bold=True, color=WHITE_TEXT)
-
-    # 연락처 등 추가 내용
-    if slide_data['bullets']:
-        info_box = slide.shapes.add_textbox(
-            Inches(1.5), Inches(4.0), Inches(10), Inches(2.5)
-        )
-        tf2 = info_box.text_frame
-        tf2.word_wrap = True
-        for _, text in slide_data['bullets']:
-            segments = strip_md_formatting(text)
-            p = tf2.add_paragraph()
-            p.alignment = PP_ALIGN.CENTER
-            for seg_text, is_bold in segments:
-                run = p.add_run()
-                run.text = seg_text
-                set_font(run, size=20, bold=is_bold, color=WHITE_TEXT)
-
-    return slide
-
-
-def generate(input_path, output_path, template_path=None, project_root=None):
-    """메인 생성 함수"""
-    # 입력 파일 읽기
-    with open(input_path, 'r', encoding='utf-8') as f:
-        raw = f.read()
-
-    # front matter 파싱
-    meta, body = parse_front_matter(raw)
-    print(f"[*] 메타데이터: {meta}")
-
-    # 슬라이드 파싱
-    slides = parse_slides(body)
-    print(f"[*] {len(slides)}개 슬라이드 파싱 완료")
-
-    # 프레젠테이션 생성
-    if template_path and os.path.exists(template_path):
-        print(f"[*] 템플릿 사용: {template_path}")
-        prs = Presentation(template_path)
-    else:
-        print("[*] 기본 스타일 적용 (청색 바 + 회색 헤더)")
-        prs = Presentation()
-
-    # 슬라이드 크기 (16:9)
+def fallback_generate(slides_data, meta, output_path):
+    """템플릿 없이 기본 스타일로 생성"""
+    prs = Presentation()
     prs.slide_width = SLIDE_WIDTH
     prs.slide_height = SLIDE_HEIGHT
 
-    if project_root is None:
-        project_root = str(Path(input_path).parent.parent)
+    layout = prs.slide_layouts[6]  # blank
 
-    # 표지 생성
-    create_title_slide(prs, meta)
-    print("  [+] 표지 슬라이드 생성")
+    # 표지
+    slide = prs.slides.add_slide(layout)
+    bg = slide.background.fill
+    bg.solid()
+    bg.fore_color.rgb = BLUE_BAR_COLOR
+    txBox = slide.shapes.add_textbox(Inches(1.5), Inches(2.0), Inches(10), Inches(1.5))
+    tf = txBox.text_frame
+    tf.word_wrap = True
+    p = tf.paragraphs[0]
+    p.alignment = PP_ALIGN.CENTER
+    run = p.add_run()
+    run.text = meta.get('title', '')
+    set_font(run, name=FONT_TITLE, size=40, bold=True, color=WHITE_TEXT)
 
-    # 각 슬라이드 생성
-    for i, sd in enumerate(slides):
+    # 콘텐츠 슬라이드
+    for sd in slides_data:
         if sd['is_title']:
-            continue  # 표지는 이미 생성
-        elif sd['is_thanks']:
-            create_thanks_slide(prs, sd)
-            print(f"  [+] [{i+1}] {sd['title']} (감사 슬라이드)")
-        else:
-            create_content_slide(prs, sd, project_root)
-            print(f"  [+] [{i+1}] {sd['title']}")
+            continue
+        slide = prs.slides.add_slide(layout)
+        # 제목
+        title_box = slide.shapes.add_textbox(Inches(0.5), Inches(0.2), Inches(12), Inches(0.8))
+        p = title_box.text_frame.paragraphs[0]
+        run = p.add_run()
+        run.text = sd['title']
+        set_font(run, name=FONT_TITLE, size=28, bold=True)
+        # 본문
+        if sd['bullets']:
+            body_box = slide.shapes.add_textbox(Inches(0.7), Inches(1.2), Inches(11.5), Inches(5.5))
+            body_box.text_frame.word_wrap = True
+            for level, text in sd['bullets']:
+                add_rich_text(body_box.text_frame, text, size=18, level=level)
 
-    # 저장
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     prs.save(output_path)
+    return len(prs.slides)
+
+
+# ──────────────────────────────────────────
+# 메인 생성 로직
+# ──────────────────────────────────────────
+
+def generate(input_path, output_path, template_path=None, project_root=None):
+    """메인 생성 함수"""
+    with open(input_path, 'r', encoding='utf-8') as f:
+        raw = f.read()
+
+    meta, body = parse_front_matter(raw)
+    print(f"[*] 메타데이터: {meta}")
+
+    slides_data = parse_slides(body)
+    print(f"[*] {len(slides_data)}개 슬라이드 파싱 완료")
+
+    # 템플릿이 없으면 폴백
+    if not template_path or not os.path.exists(template_path):
+        print("[*] 템플릿 없음 — 기본 스타일 적용")
+        count = fallback_generate(slides_data, meta, output_path)
+        print(f"\n[OK] 저장 완료: {output_path}")
+        print(f"     슬라이드 수: {count}")
+        return
+
+    print(f"[*] 템플릿 사용: {template_path}")
+    engine = TemplateEngine(template_path)
+    print(f"  [*] 템플릿 슬라이드 {engine.tpl_slide_count}개 분석 완료")
+
+    # 콘텐츠 슬라이드만 필터링 (표지/감사 제외)
+    content_slides = [s for s in slides_data if not s['is_title'] and not s['is_thanks']]
+    thanks_slides = [s for s in slides_data if s['is_thanks']]
+
+    # 1. 표지
+    engine.add_title_slide(meta)
+    print("  [+] 표지")
+
+    # 2. 목차 (콘텐츠 슬라이드 제목들)
+    toc_titles = [s['title'] for s in content_slides[:8]]  # 최대 8개
+    engine.add_toc_slide(toc_titles)
+    print("  [+] 목차")
+
+    # 3. 콘텐츠 슬라이드
+    page = 3
+    for i, sd in enumerate(content_slides):
+        body = ''
+        if sd['bullets']:
+            body = bullets_to_text(sd['bullets'])
+        if sd['table']:
+            table_data = parse_table(sd['table'])
+            table_lines = []
+            for row in table_data:
+                table_lines.append(' | '.join(row))
+            if body:
+                body += '\n\n'
+            body += '\n'.join(table_lines)
+
+        engine.add_content_slide(
+            title=sd['title'],
+            body_text=body,
+            section_label=meta.get('title', ''),
+            page_num=str(page),
+        )
+        print(f"  [+] [{page}] {sd['title']}")
+        page += 1
+
+        # 발표자 노트
+        if sd['notes']:
+            slide = engine.prs.slides[-1]
+            notes = slide.notes_slide
+            tf = notes.notes_text_frame
+            for note in sd['notes']:
+                p = tf.add_paragraph()
+                p.text = note
+
+    # 4. 감사 슬라이드
+    if thanks_slides:
+        engine.add_thanks_slide(meta)
+        print("  [+] 감사합니다")
+
+    # 저장
+    engine.save(output_path)
+    total = len(engine.prs.slides)
     print(f"\n[OK] 저장 완료: {output_path}")
-    print(f"     슬라이드 수: {len(prs.slides)}")
+    print(f"     슬라이드 수: {total}")
 
 
 def find_template(templates_dir):
@@ -498,29 +643,24 @@ def main():
                         help='템플릿 PPTX 파일 (기본: templates/ 폴더 자동 탐색)')
     args = parser.parse_args()
 
-    # 프로젝트 루트 결정
     script_dir = Path(__file__).resolve().parent
     project_root = script_dir.parent
 
-    # 입력 파일
     input_path = args.input or str(project_root / 'content' / 'slides.md')
     if not os.path.exists(input_path):
         print(f"[ERROR] 입력 파일을 찾을 수 없습니다: {input_path}")
         sys.exit(1)
 
-    # 템플릿
     template_path = args.template
     if template_path is None:
         template_path = find_template(str(project_root / 'templates'))
 
-    # 출력 파일
     if args.output:
         output_path = args.output
     else:
-        # 메타데이터에서 제목 추출
         with open(input_path, 'r', encoding='utf-8') as f:
-            meta, _ = parse_front_matter(f.read())
-        title = meta.get('title', 'presentation')
+            m, _ = parse_front_matter(f.read())
+        title = m.get('title', 'presentation')
         safe_title = re.sub(r'[^\w가-힣]', '_', title)
         date_str = datetime.now().strftime('%Y%m%d')
         output_path = str(project_root / 'output' / f'{date_str}_{safe_title}.pptx')

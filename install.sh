@@ -20,15 +20,28 @@ ls "$CLAUDE_DIR/commands/"*.md | xargs -I{} basename {}
 
 # 3. 공용 스크립트 복사
 cp "$SCRIPT_DIR/scripts/generate_pptx.py" "$CLAUDE_DIR/scripts/"
-echo "[+] generate_pptx.py 설치 완료"
+cp "$SCRIPT_DIR/scripts/md2gachon.js" "$CLAUDE_DIR/scripts/"
+cp "$SCRIPT_DIR/scripts/build_pptx.sh" "$CLAUDE_DIR/scripts/"
+echo "[+] 스크립트 설치 완료 (md2gachon.js, build_pptx.sh, generate_pptx.py)"
 
-# 4. python-pptx 설치 확인
+# 4. pptxgenjs 설치 확인
+if node -e "require('pptxgenjs')" 2>/dev/null; then
+    echo "[+] pptxgenjs 이미 설치됨"
+else
+    echo "[*] pptxgenjs 설치 중..."
+    mkdir -p /tmp/pptx_modules
+    cd /tmp/pptx_modules
+    npm init -y > /dev/null 2>&1
+    npm install pptxgenjs > /dev/null 2>&1
+    echo "[+] pptxgenjs 설치 완료 (/tmp/pptx_modules)"
+fi
+
+# 5. python-pptx 설치 확인 (대안용)
 if python -c "import pptx" 2>/dev/null; then
     echo "[+] python-pptx 이미 설치됨"
 else
     echo "[*] python-pptx 설치 중..."
-    pip install python-pptx
-    echo "[+] python-pptx 설치 완료"
+    pip install python-pptx 2>/dev/null || echo "[!] python-pptx 설치 실패 (선택사항)"
 fi
 
 echo ""
